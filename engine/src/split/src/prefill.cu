@@ -1358,6 +1358,27 @@ void Engine::prefill_draft(int C, int set) {
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    // FNX_PF_WIN_MAX=n (off: 0): a read of at most n tokens goes through verify windows of MAXT rows instead of the prompt path, as the
+    // decode does (verify, commit, then the draft layer over the kept rows with the tokens after them). The prompt path's exchange per
+    // layer has a floor of about 100 ms on three cards over PCIe 3 (3x TITAN RTX: 4 tokens 160 ms, 16 tokens 108 ms) that a window
+    // (about 2-3 ms a row) does not; a conversation's short additions are such reads. Not for image cells or DFlash2's tap ring
+    static const int win_max = (int) env_int("FNX_PF_WIN_MAX", 0);
+    bool small = win_max > 0 && !tokens.empty() && (int) tokens.size() <= win_max && !df2_on() && pos_ + (int) tokens.size() <= max_ctx_;
+    for (size_t i = 0; small && i < tokens.size(); ++i) small = tokens[i] < IMAGE_TOK && (m_.ple_image <= 0 || tokens[i] != (int) m_.ple_image);
+    if (small) {
+        for (size_t i = 0; i < tokens.size(); i += MAXT) {
+            const int T = (int) std::min<size_t>(MAXT, tokens.size() - i), p0 = pos_;
+            verify(std::vector<int>(tokens.begin() + (long) i, tokens.begin() + (long) i + T));
+            commit(T);
+            if (mtp_) {   // the draft layer's cells for these rows: row t's input is the token after it
+                std::vector<int> nx((size_t) T);
+                for (int t = 0; t < T; ++t) nx[(size_t) t] = i + t + 1 < tokens.size() ? tokens[i + t + 1] : after;
+                draft(T, true, 0, nx, p0, nullptr, false);
+            }
+            if (on_prefill_chunk) on_prefill_chunk((int) (i + T));
+        }
+        return;
+    }
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
